@@ -5,7 +5,6 @@
         public string encoded_image { get; set; }
         public bool attributes { get; set; }
         public bool GetCroppedFace { get; set; }
-        public string Algorithm { get; set; }
     }
     public class PassiveLivenessFaces
     {

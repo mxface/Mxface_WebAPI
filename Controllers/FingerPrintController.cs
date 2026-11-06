@@ -1,4 +1,4 @@
-using Google.Protobuf;
+﻿using Google.Protobuf;
 using Grpc.Core;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -28,6 +28,7 @@ namespace MxfaceWebAPI.Controllers
         private const int SearchMode = 0;
         private const int DeleteMode = 0;
         private const int LivenessMode = 0;
+        private const int AuthMode = 0;
         private const int FinagerModality = 1;
 
         // TODO: same unconfirmed-placeholder caveat as FaceController's BioFormat/BioPosition codes —
@@ -65,6 +66,39 @@ namespace MxfaceWebAPI.Controllers
             _clientApiClient = clientApiClient;
         }
         #endregion
+
+        // Enroll/Search input rule: a legacy single image (fingerPrint) is used as-is and Ver/Bio
+        // are ignored; only when fingerPrint is empty is the Bio array used, with Ver "2.0"
+        // mandatory and up to 10 fingers (see BioItemValidator.FingerRules).
+        private static MasterErrorMapping? BuildFingerBioData(string? fingerPrint, string? ver, List<BioItemRequest>? bio, out List<BioData> bioData)
+        {
+            if (!string.IsNullOrEmpty(fingerPrint))
+            {
+                var (format, width, height) = global::MxfaceWebAPI.CommonHelper.CommonHelper.DetectImageFormat(fingerPrint);
+                bioData = new List<BioData>
+                {
+                    new BioData { Format = format, Version = BmpBioDataVersion, Wd = width, Ht = height, Data = fingerPrint }
+                };
+                return null;
+            }
+
+            return BioItemValidator.TryBuild(ver, bio, BioItemValidator.FingerRules, out bioData);
+        }
+
+        private TResponse BioErrorResponse<TResponse>(MasterErrorMapping error) where TResponse : BiomatricBaseResponse, new()
+        {
+            Response.StatusCode = error.HttpStatus;
+            var response = new TResponse { Code = error.HttpStatus };
+            if (error.Field == "message")
+            {
+                response.Message = error.Message;
+            }
+            else
+            {
+                response.ErrorMessage = error.Message;
+            }
+            return response;
+        }
 
         #region fingerprint Verify
         /// <summary>
@@ -144,7 +178,7 @@ namespace MxfaceWebAPI.Controllers
             {
                 _logger.LogError(ex, "{Operation} failed unexpectedly", nameof(Verify));
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
-                return Task.FromResult(new VerifyFingerPrintsResponse
+                return EmailAndReturnAsync("FingerPrint_Verify", ex, new VerifyFingerPrintsResponse
                 {
                     Code = BiometricResponseCode.ServiceUnavailable,
                     ErrorMessage = "Something went wrong, please try again later"
@@ -168,7 +202,7 @@ namespace MxfaceWebAPI.Controllers
             BiometricEnrollResponse response = new BiometricEnrollResponse();
             try
             {
-                if (request == null || string.IsNullOrEmpty(request.FingerPrint) || string.IsNullOrEmpty(request.ExternalId) || string.IsNullOrEmpty(request.Group))
+                if (request == null || string.IsNullOrEmpty(request.ExternalId) || string.IsNullOrEmpty(request.Group))
                 {
                     response.ErrorMessage = InvalidRequestMessage;
                     response.Code = BiometricResponseCode.BadRequest;
@@ -176,21 +210,20 @@ namespace MxfaceWebAPI.Controllers
                     return Task.FromResult(response);
                 }
 
+                var bioError = BuildFingerBioData(request.FingerPrint, request.Ver, request.Bio, out var bioData);
+                if (bioError != null)
+                {
+                    return Task.FromResult(BioErrorResponse<BiometricEnrollResponse>(bioError));
+                }
+
                 // The master's real Enroll schema has no identity field of its own — it echoes
                 // back request.ExternalId (sent as demographics.referenceId) inside the response's
                 // "data.referenceId", which BiometricEnrollResponse.IdentityId maps to.
-                var (format,width, height) = global::MxfaceWebAPI.CommonHelper.CommonHelper.DetectImageFormat(request.FingerPrint);
                 var masterPayload = new FingerPrintEnrollMasterPayload
                 {
                     GroupName = request.Group,
                     Demographics = new DemographicsPayload { ReferenceId = request.ExternalId },
-                    Fingerprints = new FingerprintsPayload
-                    {
-                        BioData = new List<BioData>
-                        {
-                            new BioData { Format = format, Version = BmpBioDataVersion, Wd = width, Ht = height, Data = request.FingerPrint }
-                        }
-                    }
+                    Fingerprints = new FingerprintsPayload { BioData = bioData }
                 };
 
                 return CallAsync<BiometricEnrollResponse>(
@@ -226,7 +259,7 @@ namespace MxfaceWebAPI.Controllers
             {
                 _logger.LogError(ex, "{Operation} failed unexpectedly", nameof(Enroll));
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
-                return Task.FromResult(new BiometricEnrollResponse
+                return EmailAndReturnAsync("FingerPrint_Enroll", ex, new BiometricEnrollResponse
                 {
                     Code = BiometricResponseCode.ServiceUnavailable,
                     ErrorMessage = "Something went wrong, please try again later"
@@ -249,7 +282,7 @@ namespace MxfaceWebAPI.Controllers
         {
             BiometricSearchResponse response = new BiometricSearchResponse();
 
-            if (request == null || string.IsNullOrEmpty(request.FingerPrint) || string.IsNullOrEmpty(request.Group))
+            if (request == null || string.IsNullOrEmpty(request.Group))
             {
                 response.ErrorMessage = InvalidRequestMessage;
                 response.Code = BiometricResponseCode.BadRequest;
@@ -259,17 +292,16 @@ namespace MxfaceWebAPI.Controllers
 
             try
             {
-                var (format,width, height) = global::MxfaceWebAPI.CommonHelper.CommonHelper.DetectImageFormat(request.FingerPrint);
+                var bioError = BuildFingerBioData(request.FingerPrint, request.Ver, request.Bio, out var bioData);
+                if (bioError != null)
+                {
+                    return Task.FromResult(BioErrorResponse<BiometricSearchResponse>(bioError));
+                }
+
                 var masterPayload = new FingerPrintSearchMasterPayload
                 {
                     GroupName = request.Group,
-                    Fingerprints = new FingerprintsPayload
-                    {
-                        BioData = new List<BioData>
-                        {
-                            new BioData { Format = format, Version = BmpBioDataVersion, Wd = width, Ht = height, Data = request.FingerPrint }
-                        }
-                    }
+                    Fingerprints = new FingerprintsPayload { BioData = bioData }
                 };
 
                 return CallAsync<BiometricSearchResponse>(
@@ -300,7 +332,84 @@ namespace MxfaceWebAPI.Controllers
             {
                 _logger.LogError(ex, "{Operation} failed unexpectedly", nameof(Search));
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
-                return Task.FromResult(new BiometricSearchResponse
+                return EmailAndReturnAsync("FingerPrint_Search", ex, new BiometricSearchResponse
+                {
+                    Code = BiometricResponseCode.ServiceUnavailable,
+                    ErrorMessage = "Something went wrong, please try again later"
+                });
+            }
+        }
+        #endregion
+
+        #region fingerprint Auth
+        /// <summary>
+        /// Checks fingerprint image(s) against the templates already enrolled for an identity in a group (1:1 authentication).
+        /// </summary>
+        /// <param name="request">The identity and group to check against, and the fingerprint image(s) to check.</param>
+        /// <returns>Whether the fingerprint(s) match the enrolled identity.</returns>
+        [HttpPost]
+        [ApiExplorerSettings(GroupName = "BiometricAPI")]
+        [Route("Auth", Name = "AuthFingerPrint")]
+        [APIAuthorizationFilter]
+        public Task<FingerPrintAuthResponse> Auth([FromBody] FingerPrintAuthRequest request)
+        {
+            FingerPrintAuthResponse response = new FingerPrintAuthResponse();
+
+            if (request == null || string.IsNullOrEmpty(request.ExternalId) || string.IsNullOrEmpty(request.Group))
+            {
+                response.ErrorMessage = InvalidRequestMessage;
+                response.Code = BiometricResponseCode.BadRequest;
+                Response.StatusCode = BiometricResponseCode.BadRequest;
+                return Task.FromResult(response);
+            }
+
+            try
+            {
+                var bioError = BuildFingerBioData(request.FingerPrint, request.Ver, request.Bio, out var bioData);
+                if (bioError != null)
+                {
+                    return Task.FromResult(BioErrorResponse<FingerPrintAuthResponse>(bioError));
+                }
+
+                var masterPayload = new FingerPrintAuthMasterPayload
+                {
+                    GroupName = request.Group,
+                    Demographics = new DemographicsPayload { ReferenceId = request.ExternalId },
+                    Fingerprints = new FingerprintsPayload { BioData = bioData }
+                };
+
+                // Success (match or no-match) -> {"matched": 0|1}, see CallAsync's
+                // BiometricAuthResponse branch; unknown externalId (ec -1020) -> 400
+                // "External Id Not found" via MasterErrorMapper.
+                return CallAsync<FingerPrintAuthResponse>(
+                    AuthMode, masterPayload, (r, o) => _clientApiClient.AuthAsync(r, o).ResponseAsync, nameof(Auth),
+                    BiometricFeatureType.FingerPrintAuth);
+            }
+            catch (FormatException ex)
+            {
+                _logger.LogError(ex, "{Operation} received invalid base64 data", nameof(Auth));
+                Response.StatusCode = BiometricResponseCode.BadRequest;
+                return Task.FromResult(new FingerPrintAuthResponse
+                {
+                    Code = BiometricResponseCode.BadRequest,
+                    Message = "The input is not a valid Base-64 string."
+                });
+            }
+            catch (InvalidDataException ex)
+            {
+                _logger.LogError(ex, "{Operation} received a non-BMP or malformed image", nameof(Auth));
+                Response.StatusCode = BiometricResponseCode.BadRequest;
+                return Task.FromResult(new FingerPrintAuthResponse
+                {
+                    Code = BiometricResponseCode.BadRequest,
+                    Message = "Not valid biometric data or invalid format."
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "{Operation} failed unexpectedly", nameof(Auth));
+                Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
+                return EmailAndReturnAsync("FingerPrint_Auth", ex, new FingerPrintAuthResponse
                 {
                     Code = BiometricResponseCode.ServiceUnavailable,
                     ErrorMessage = "Something went wrong, please try again later"
@@ -347,7 +456,7 @@ namespace MxfaceWebAPI.Controllers
             {
                 _logger.LogError(ex, "{Operation} failed unexpectedly", nameof(Delete));
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
-                return Task.FromResult(new BiomatricBaseResponse
+                return EmailAndReturnAsync("FingerPrint_Delete", ex, new BiomatricBaseResponse
                 {
                     Code = BiometricResponseCode.ServiceUnavailable,
                     ErrorMessage = "Something went wrong, please try again later"
@@ -499,6 +608,7 @@ namespace MxfaceWebAPI.Controllers
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Liveness) call failed");
+                await SendExceptionEmailAsync("FingerPrint_Liveness", ex).ConfigureAwait(true);
                 response.Code = BiometricResponseCode.ServiceUnavailable;
                 response.ErrorMessage = "Fingerprint liveness service is unavailable.";
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;

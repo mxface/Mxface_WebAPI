@@ -7,6 +7,7 @@ using MxfaceWebAPI.Grpc;
 using MxfaceWebAPI.Grpc.AbisClient;
 using MxfaceWebAPI.Models;
 using MxfaceWebAPI.Models.Response;
+using MxfaceWebAPI.Services;
 
 namespace MxfaceWebAPI.Controllers
 {
@@ -126,8 +127,10 @@ namespace MxfaceWebAPI.Controllers
                 string? masterErrorCode = null;
                 string? masterErrorMessage = null;
                 JsonElement? dataElement = null;
+                JsonElement rootElement;
                 using (var masterResponseDoc = JsonDocument.Parse(grpcResponse.ResponseJson))
                 {
+                    rootElement = masterResponseDoc.RootElement.Clone();
                     if (masterResponseDoc.RootElement.TryGetProperty("em", out var emEl) && emEl.ValueKind == JsonValueKind.String)
                     {
                         masterErrorMessage = emEl.GetString();
@@ -225,6 +228,27 @@ namespace MxfaceWebAPI.Controllers
                     }
                 }
 
+                // Same per-record idea for a "data" OBJECT carrying its own ec/em — confirmed live
+                // on FingerPrint Auth: envelope ec "0" but data {"ec":-1020,"em":"ReferenceId not
+                // found"}. ec here may be numeric or a string; a missing or "0" ec is a real success.
+                if (dataElement.HasValue && dataElement.Value.ValueKind == JsonValueKind.Object
+                    && dataElement.Value.TryGetProperty("ec", out var dataEcEl))
+                {
+                    var dataEc = dataEcEl.ValueKind switch
+                    {
+                        JsonValueKind.String => dataEcEl.GetString(),
+                        JsonValueKind.Number => dataEcEl.GetRawText(),
+                        _ => null
+                    };
+                    if (!string.IsNullOrEmpty(dataEc) && dataEc != "0")
+                    {
+                        var dataEm = dataElement.Value.TryGetProperty("em", out var dataEmEl) && dataEmEl.ValueKind == JsonValueKind.String
+                            ? dataEmEl.GetString() : null;
+                        _logger.LogError("Master rejected {Operation} inside data: ec={ErrorCode} em={ErrorMessage}", operationName, dataEc, dataEm);
+                        return await BuildMasterErrorResponseAsync(dataEc, dataEm);
+                    }
+                }
+
                 // Not every operation's "data" is a JSON object on success — Delete's, for
                 // example, comes back as an empty string rather than {}. Deserializing a
                 // non-object value (string/number/array/null) into TResponse throws, so only
@@ -277,6 +301,50 @@ namespace MxfaceWebAPI.Controllers
                     verifyResponse.MatchingScore = null;
                     verifyResponse.Code = null;
                     verifyResponse.Message = null;
+                }
+
+                // FingerPrint/Iris Auth (1:1 against a stored referenceId). Iris is assumed to share
+                // FingerPrint's shape — unconfirmed until a live Iris Auth is captured. Confirmed live
+                // for FingerPrint, a match comes
+                // back candidates-based like Verify: data.candidates[0].analytics.confidence
+                // ("3492"). A flat data.matchingScore and a no-match {"matched":false,...} are also
+                // handled, as earlier samples showed those. The master has already made the match
+                // decision itself (a no-match returns no candidate), so Matched follows it — any
+                // positive score and not matched:false — instead of re-applying matchingThreshold.
+                // Read from "data" when the master wraps it, otherwise from the top level.
+                if (response is BiometricAuthResponse authResponse)
+                {
+                    var authSource = dataElement.HasValue && dataElement.Value.ValueKind == JsonValueKind.Object
+                        ? dataElement.Value
+                        : rootElement;
+
+                    static double? ReadScore(JsonElement el) => el.ValueKind switch
+                    {
+                        JsonValueKind.String when double.TryParse(el.GetString(), out var s) => s,
+                        JsonValueKind.Number => el.GetDouble(),
+                        _ => null
+                    };
+
+                    double? authScore = null;
+                    if (authSource.TryGetProperty("candidates", out var authCandidatesEl)
+                        && authCandidatesEl.ValueKind == JsonValueKind.Array
+                        && authCandidatesEl.GetArrayLength() > 0
+                        && authCandidatesEl[0].TryGetProperty("analytics", out var authAnalyticsEl)
+                        && authAnalyticsEl.TryGetProperty("confidence", out var authConfidenceEl))
+                    {
+                        authScore = ReadScore(authConfidenceEl);
+                    }
+                    else if (authSource.TryGetProperty("matchingScore", out var authScoreEl))
+                    {
+                        authScore = ReadScore(authScoreEl);
+                    }
+
+                    var masterSaysNoMatch = authSource.TryGetProperty("matched", out var authMatchedEl)
+                        && authMatchedEl.ValueKind == JsonValueKind.False;
+
+                    authResponse.Matched = !masterSaysNoMatch && authScore > 0 ? 1 : 0;
+                    authResponse.Code = null;
+                    authResponse.Message = null;
                 }
 
                 // Same trimming as FingerPrint Verify above, for Iris's separate response type.
@@ -394,6 +462,7 @@ namespace MxfaceWebAPI.Controllers
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC {Operation} call failed with status {StatusCode}", operationName, ex.StatusCode);
+                await SendExceptionEmailAsync(operationName, ex).ConfigureAwait(true);
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
 
                 await LogTransactionSafeAsync(new TransactionLogEntry
@@ -421,6 +490,7 @@ namespace MxfaceWebAPI.Controllers
             catch (Exception ex)
             {
                 _logger.LogError(ex, "{Operation} failed unexpectedly", operationName);
+                await SendExceptionEmailAsync(operationName, ex).ConfigureAwait(true);
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
 
                 await LogTransactionSafeAsync(new TransactionLogEntry
@@ -459,6 +529,35 @@ namespace MxfaceWebAPI.Controllers
             {
                 _logger.LogError(ex, "Failed to write transaction log for reqId {ReqId}", entry.ReqId);
             }
+        }
+
+        // Alerts the developer team about an unexpected failure (gRPC/master unavailable, or an
+        // unhandled exception) — same behavior as the legacy webapi.face ExceptionMailSend calls.
+        // Not for caller mistakes (bad base64 / invalid image / validation), which stay 400s with
+        // no email. Resolved from RequestServices so derived controllers need no constructor change.
+        // A failed send must never change the caller's response, so it's swallowed after logging.
+        protected async Task SendExceptionEmailAsync(string operation, Exception ex)
+        {
+            try
+            {
+                var emailService = HttpContext?.RequestServices.GetService<IEmailService>();
+                if (emailService != null)
+                {
+                    await emailService.ExceptionMailSend(operation, ex).ConfigureAwait(true);
+                }
+            }
+            catch (Exception emailEx)
+            {
+                _logger.LogError(emailEx, "Failed to send exception alert email for {Operation}", operation);
+            }
+        }
+
+        // For non-async actions that return Task.FromResult(...) from their catch blocks: sends the
+        // alert email, then completes with the given error response.
+        protected async Task<T> EmailAndReturnAsync<T>(string operation, Exception ex, T response)
+        {
+            await SendExceptionEmailAsync(operation, ex).ConfigureAwait(true);
+            return response;
         }
 
         protected static string Truncate(string value, int maxLength) =>

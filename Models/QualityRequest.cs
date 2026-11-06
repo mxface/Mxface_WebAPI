@@ -7,7 +7,8 @@ namespace MxfaceWebAPI.Models
         [JsonPropertyName("encoded_image")]
         public string EncodedImage { get; set; }
 
-        public double? MinimumDistanceBetweenEyeThreshold { get; set; }
+        // int? like the other Face APIs (CommonProperty) — out-of-Int32 values fail model binding with 400.
+        public int? MinimumDistanceBetweenEyeThreshold { get; set; }
 
         public bool? Attributes { get; set; }
     }

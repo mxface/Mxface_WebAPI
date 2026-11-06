@@ -16,6 +16,10 @@ namespace MxfaceWebAPI.Common
         // Delete) can tell "referenceId doesn't exist in ABIS" apart from other failures.
         public const string ExternalIdNotFoundMessage = "External Id Not found";
 
+        // Mapped message when the master's identify-before-enrol step (Finger/Iris Enroll) finds
+        // the submitted biometric already belongs to an enrolled subject.
+        public const string BiometricAlreadyEnrolledMessage = "Biometric already enrolled";
+
         private static readonly MasterErrorMapping InvalidBiometric =
             new(StatusCodes.Status400BadRequest, "message", "Not valid biometric data or invalid format.");
 
@@ -57,6 +61,13 @@ namespace MxfaceWebAPI.Common
                 return InvalidBiometric;
             }
 
+            // The master runs an identify before every Finger/Iris enrol; a hit comes back as
+            // "Matching subject found during identification — enrolment held for manual review".
+            if (lower.Contains("matching subject found") || lower.Contains("held for manual review"))
+            {
+                return new MasterErrorMapping(StatusCodes.Status400BadRequest, "message", BiometricAlreadyEnrolledMessage);
+            }
+
             if (lower.Contains("duplicate") && lower.Contains("biometric"))
             {
                 return new MasterErrorMapping(StatusCodes.Status400BadRequest, "message", "Duplicate Biometric");
@@ -84,7 +95,8 @@ namespace MxfaceWebAPI.Common
 
             // "Citizen not found" (ec=-1020) — the referenceId doesn't exist under this client's
             // tenant (either never enrolled, or belongs to a different subscription key entirely).
-            if (lower.Contains("citizen") && lower.Contains("not found"))
+            // FingerPrint Auth returns the same ec as "ReferenceId not found" (confirmed live).
+            if ((lower.Contains("citizen") || lower.Contains("referenceid")) && lower.Contains("not found"))
             {
                 return new MasterErrorMapping(StatusCodes.Status400BadRequest, "message", ExternalIdNotFoundMessage);
             }

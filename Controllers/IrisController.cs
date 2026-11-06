@@ -30,6 +30,7 @@ namespace MxfaceWebAPI.Controllers
         private const int SearchMode = 0;
         private const int DeleteMode = 0;
         private const int LivenessMode = 0;
+        private const int AuthMode = 0;
         private const int IrisModality = 2;
 
         // TODO: same unconfirmed-placeholder caveat as Face/Finger's BioFormat/BioPosition codes —
@@ -71,6 +72,39 @@ namespace MxfaceWebAPI.Controllers
             _emailService = emailService;
         }
         #endregion
+
+        // Enroll/Search/Auth input rule: a legacy single image (iris) is used as-is and Ver/Bio
+        // are ignored; only when iris is empty is the Bio array used, with Ver "2.0" mandatory
+        // and up to 2 irises (see BioItemValidator.IrisRules).
+        private static MasterErrorMapping? BuildIrisBioData(string? iris, string? ver, List<BioItemRequest>? bio, out List<BioData> bioData)
+        {
+            if (!string.IsNullOrEmpty(iris))
+            {
+                var (format, width, height) = global::MxfaceWebAPI.CommonHelper.CommonHelper.DetectImageFormat(iris);
+                bioData = new List<BioData>
+                {
+                    new BioData { Format = format, Version = BmpBioDataVersion, Wd = width, Ht = height, Data = iris }
+                };
+                return null;
+            }
+
+            return BioItemValidator.TryBuild(ver, bio, BioItemValidator.IrisRules, out bioData);
+        }
+
+        private TResponse BioErrorResponse<TResponse>(MasterErrorMapping error) where TResponse : BiomatricBaseResponse, new()
+        {
+            Response.StatusCode = error.HttpStatus;
+            var response = new TResponse { Code = error.HttpStatus };
+            if (error.Field == "message")
+            {
+                response.Message = error.Message;
+            }
+            else
+            {
+                response.ErrorMessage = error.Message;
+            }
+            return response;
+        }
 
         #region iris Verify
         /// <summary>
@@ -139,7 +173,6 @@ namespace MxfaceWebAPI.Controllers
             catch (InvalidDataException ex)
             {
                 _logger.LogError(ex, "{Operation} received a non-BMP or malformed image", nameof(Verify));
-                await _emailService.ExceptionMailSend(nameof(Verify), ex).ConfigureAwait(true);
                 Response.StatusCode = BiometricResponseCode.BadRequest;
                 return new VerifyIrisResponse
                 {
@@ -177,7 +210,7 @@ namespace MxfaceWebAPI.Controllers
             try
             {
 
-                if (request == null || string.IsNullOrEmpty(request.Iris) || string.IsNullOrEmpty(request.ExternalId) || string.IsNullOrEmpty(request.Group))
+                if (request == null || string.IsNullOrEmpty(request.ExternalId) || string.IsNullOrEmpty(request.Group))
                 {
                     response.ErrorMessage = InvalidRequestMessage;
                     response.Code = BiometricResponseCode.BadRequest;
@@ -185,21 +218,20 @@ namespace MxfaceWebAPI.Controllers
                     return response;
                 }
 
+                var bioError = BuildIrisBioData(request.Iris, request.Ver, request.Bio, out var bioData);
+                if (bioError != null)
+                {
+                    return BioErrorResponse<BiometricEnrollResponse>(bioError);
+                }
+
                 // The master's real Enroll schema has no identity field of its own — it echoes
                 // back request.ExternalId (sent as demographics.referenceId) inside the response's
                 // "data.referenceId", which BiometricEnrollResponse.IdentityId maps to.
-                var (format,width, height) = global::MxfaceWebAPI.CommonHelper.CommonHelper.DetectImageFormat(request.Iris);
                 var masterPayload = new IrisEnrollMasterPayload
                 {
                     GroupName = request.Group,
                     Demographics = new DemographicsPayload { ReferenceId = request.ExternalId },
-                    Irises = new FingerprintsPayload
-                    {
-                        BioData = new List<BioData>
-                        {
-                            new BioData { Format = format, Version = BmpBioDataVersion, Wd = width, Ht = height, Data = request.Iris }
-                        }
-                    }
+                    Irises = new FingerprintsPayload { BioData = bioData }
                 };
 
                 return await CallAsync<BiometricEnrollResponse>(
@@ -260,7 +292,7 @@ namespace MxfaceWebAPI.Controllers
         {
             BiometricSearchResponse response = new BiometricSearchResponse();
 
-            if (request == null || string.IsNullOrEmpty(request.Iris) || string.IsNullOrEmpty(request.Group))
+            if (request == null || string.IsNullOrEmpty(request.Group))
             {
                 response.ErrorMessage = InvalidRequestMessage;
                 response.Code = BiometricResponseCode.BadRequest;
@@ -270,17 +302,16 @@ namespace MxfaceWebAPI.Controllers
 
             try
             {
-                var (format,width, height) = global::MxfaceWebAPI.CommonHelper.CommonHelper.DetectImageFormat(request.Iris);
+                var bioError = BuildIrisBioData(request.Iris, request.Ver, request.Bio, out var bioData);
+                if (bioError != null)
+                {
+                    return BioErrorResponse<BiometricSearchResponse>(bioError);
+                }
+
                 var masterPayload = new IrisSearchMasterPayload
                 {
                     GroupName = request.Group,
-                    Irises = new FingerprintsPayload
-                    {
-                        BioData = new List<BioData>
-                        {
-                            new BioData { Format = format, Version = BmpBioDataVersion, Wd = width, Ht = height, Data = request.Iris }
-                        }
-                    }
+                    Irises = new FingerprintsPayload { BioData = bioData }
                 };
 
                 return await CallAsync<BiometricSearchResponse>(
@@ -315,6 +346,84 @@ namespace MxfaceWebAPI.Controllers
                 await _emailService.ExceptionMailSend(nameof(Search), ex).ConfigureAwait(true);
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
                 return new BiometricSearchResponse
+                {
+                    Code = BiometricResponseCode.ServiceUnavailable,
+                    ErrorMessage = "Something went wrong, please try again later"
+                };
+            }
+        }
+        #endregion
+
+        #region iris Auth
+        /// <summary>
+        /// Checks iris image(s) against the templates already enrolled for an identity in a group (1:1 authentication).
+        /// </summary>
+        /// <param name="request">The identity and group to check against, and the iris image(s) to check.</param>
+        /// <returns>Whether the iris(es) match the enrolled identity.</returns>
+        [HttpPost]
+        [ApiExplorerSettings(GroupName = "BiometricAPI")]
+        [Route("Auth", Name = "AuthIris")]
+        [APIAuthorizationFilter]
+        public async Task<IrisAuthResponse> Auth([FromBody] IrisAuthRequest request)
+        {
+            IrisAuthResponse response = new IrisAuthResponse();
+
+            if (request == null || string.IsNullOrEmpty(request.ExternalId) || string.IsNullOrEmpty(request.Group))
+            {
+                response.ErrorMessage = InvalidRequestMessage;
+                response.Code = BiometricResponseCode.BadRequest;
+                Response.StatusCode = BiometricResponseCode.BadRequest;
+                return response;
+            }
+
+            try
+            {
+                var bioError = BuildIrisBioData(request.Iris, request.Ver, request.Bio, out var bioData);
+                if (bioError != null)
+                {
+                    return BioErrorResponse<IrisAuthResponse>(bioError);
+                }
+
+                var masterPayload = new IrisAuthMasterPayload
+                {
+                    GroupName = request.Group,
+                    Demographics = new DemographicsPayload { ReferenceId = request.ExternalId },
+                    Irises = new FingerprintsPayload { BioData = bioData }
+                };
+
+                // Success (match or no-match) -> {"matched": 0|1}, see CallAsync's
+                // BiometricAuthResponse branch; unknown externalId (ec -1020) -> 400
+                // "External Id Not found" via MasterErrorMapper.
+                return await CallAsync<IrisAuthResponse>(
+                    AuthMode, masterPayload, (r, o) => _clientApiClient.AuthAsync(r, o).ResponseAsync, nameof(Auth),
+                    BiometricFeatureType.IrisAuth);
+            }
+            catch (FormatException ex)
+            {
+                _logger.LogError(ex, "{Operation} received invalid base64 data", nameof(Auth));
+                Response.StatusCode = BiometricResponseCode.BadRequest;
+                return new IrisAuthResponse
+                {
+                    Code = BiometricResponseCode.BadRequest,
+                    Message = "The input is not a valid Base-64 string."
+                };
+            }
+            catch (InvalidDataException ex)
+            {
+                _logger.LogError(ex, "{Operation} received a non-BMP or malformed image", nameof(Auth));
+                Response.StatusCode = BiometricResponseCode.BadRequest;
+                return new IrisAuthResponse
+                {
+                    Code = BiometricResponseCode.BadRequest,
+                    Message = "Not valid biometric data or invalid format."
+                };
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "{Operation} failed unexpectedly", nameof(Auth));
+                await _emailService.ExceptionMailSend(nameof(Auth), ex).ConfigureAwait(true);
+                Response.StatusCode = BiometricResponseCode.ServiceUnavailable;
+                return new IrisAuthResponse
                 {
                     Code = BiometricResponseCode.ServiceUnavailable,
                     ErrorMessage = "Something went wrong, please try again later"
@@ -510,6 +619,7 @@ namespace MxfaceWebAPI.Controllers
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Liveness) call failed");
+                await _emailService.ExceptionMailSend("Iris_Liveness", ex).ConfigureAwait(true);
                 response.Code = BiometricResponseCode.ServiceUnavailable;
                 response.ErrorMessage = "Iris liveness service is unavailable.";
                 Response.StatusCode = BiometricResponseCode.ServiceUnavailable;

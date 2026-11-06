@@ -25,5 +25,7 @@ namespace MxfaceWebAPI.Common
         public const int FaceLandmark = 18;
         public const int FaceSearch = 19;
         public const int FaceDelete = 20;
+        public const int FingerPrintAuth = 21;
+        public const int IrisAuth = 22;
     }
 }

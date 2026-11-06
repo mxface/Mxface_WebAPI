@@ -893,12 +893,6 @@ namespace MxfaceWebAPI.Controllers.V3
         public async Task<ActionResult<Models.Response.FaceIdentity.FaceInfo>> Delete([FromRoute] int faceId, [FromRoute] int faceIdentityId)
         {
             Models.Response.FaceIdentity.FaceInfo response = new Models.Response.FaceIdentity.FaceInfo();
-            try
-            {
-            }
-            catch (Exception ex)
-            {
-            }
 
             // FaceInfo doesn't inherit BiomatricBaseResponse (no ErrorCode field), so ReturnResponse
             // can't key off it here — return the not-implemented status directly.

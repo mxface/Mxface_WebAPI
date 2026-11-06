@@ -92,6 +92,23 @@ namespace MxfaceWebAPI.Controllers.V3
                 });
             }
 
+            // Optional, but when sent it must be within the configured range (TC_QUALITY_005/006/007:
+            // negative, very large and 0 were all accepted before).
+            if (request.MinimumDistanceBetweenEyeThreshold.HasValue)
+            {
+                var minEyeDistance = _configuration.GetValue("FaceThreshold:MinEyeDistance", 1);
+                var maxEyeDistance = _configuration.GetValue("FaceThreshold:MaxEyeDistance", 1000);
+                var eyeDistance = request.MinimumDistanceBetweenEyeThreshold.Value;
+                if (eyeDistance < minEyeDistance || eyeDistance > maxEyeDistance)
+                {
+                    return StatusCode(BiometricResponseCode.BadRequest, new QualityResponse
+                    {
+                        Code = BiometricResponseCode.BadRequest,
+                        ErrorMessage = $"Invalid minimumDistanceBetweenEyeThreshold. Allowed range is {minEyeDistance} to {maxEyeDistance}."
+                    });
+                }
+            }
+
             // BioAnalyze-based actions call the RPC directly (not through
             // BiometricControllerBase.CallAsync, since this controller doesn't derive from it), so
             // they never hit the one place that writes faceclient_db.transactions — LogFaceTransactionAsync
@@ -170,6 +187,7 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Quality) call failed");
+                await SendExceptionEmailAsync("Face_Quality", ex).ConfigureAwait(true);
                 await LogFaceTransactionAsync(BiometricFeatureType.FaceQuality, reqId, requestTimestamp, requestPayloadJson, "{}", ex.StatusCode.ToString(), "GRPC");
                 return StatusCode(BiometricResponseCode.ServiceUnavailable, new QualityResponse
                 {
@@ -302,6 +320,7 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Analytics) call failed");
+                await SendExceptionEmailAsync("Face_Analytics", ex).ConfigureAwait(true);
                 faceAnalyticsResponse.ErrorCode = 500;
                 faceAnalyticsResponse.ErrorMessage = "Face analytics service is unavailable.";
                 await LogFaceTransactionAsync(BiometricFeatureType.FaceAnalytics, reqId, requestTimestamp, requestPayloadJson, "{}", ex.StatusCode.ToString(), "GRPC");
@@ -374,7 +393,7 @@ namespace MxfaceWebAPI.Controllers.V3
                         {
                             Modality = FaceModality,
                             Images = { analyzeImage },
-                            Features = new FeatureFlags { Detect = true, Quality = true, Gender = true, Age = true, Emotion = true }
+                            Features = new FeatureFlags { Detect = true, Quality = true, Gender = true, Age = true, Emotion = true,Crop = model.GetCroppedFace }
                         }
                     }
                 };
@@ -410,6 +429,9 @@ namespace MxfaceWebAPI.Controllers.V3
                     // -1 = not computed by the master.
                     Quality = f.Quality >= 0 ? f.Quality : 0,
                     FaceRectangle = f.Rect == null ? null : new FaceRectangle { x = f.Rect.X, y = f.Rect.Y, width = f.Rect.W, height = f.Rect.H },
+                    croppedFace = model.GetCroppedFace && f.CroppedFace.Length > 0
+                        ? Convert.ToBase64String(f.CroppedFace.ToByteArray())
+                        : null,
                     FaceAnalytics = new FaceAnalytics
                     {
                         EstimatedAge = f.Age >= 0 ? f.Age.ToString() : null,
@@ -425,6 +447,7 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Emotion) call failed");
+                await SendExceptionEmailAsync("Face_Emotion", ex).ConfigureAwait(true);
                 faceAnalyticsResponse.ErrorCode = 500;
                 faceAnalyticsResponse.ErrorMessage = "Face emotion service is unavailable.";
                 await LogFaceTransactionAsync(BiometricFeatureType.FaceEmotion, reqId, requestTimestamp, requestPayloadJson, "{}", ex.StatusCode.ToString(), "GRPC");
@@ -541,6 +564,7 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Detect) call failed");
+                await SendExceptionEmailAsync("Face_Detect", ex).ConfigureAwait(true);
                 await LogFaceTransactionAsync(BiometricFeatureType.FaceDetect, reqId, requestTimestamp, requestPayloadJson, "{}", ex.StatusCode.ToString(), "GRPC");
                 return StatusCode(500, new ApiErrorResponse { Code = 500, Error = "Face detection service is unavailable." });
             }
@@ -807,6 +831,7 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Landmark) call failed");
+                await SendExceptionEmailAsync("Face_Landmark", ex).ConfigureAwait(true);
                 faceLandmarkResponse.ErrorCode = 500;
                 faceLandmarkResponse.ErrorMessage = "Face landmark service is unavailable.";
                 await LogFaceTransactionAsync(BiometricFeatureType.FaceLandmark, reqId, requestTimestamp, requestPayloadJson, "{}", ex.StatusCode.ToString(), "GRPC");
@@ -912,6 +937,7 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (Exception ex)
             {
                 _logger.LogError(ex, "{Operation} failed unexpectedly", nameof(Verify));
+                await SendExceptionEmailAsync("Face_Verify", ex).ConfigureAwait(true);
                 return await ReturnResponse(new MatchedFaceResponse
                 {
                     ErrorCode = BiometricResponseCode.ServiceUnavailable,
@@ -984,6 +1010,11 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (Exception ex)
             {
                 _logger.LogError(ex, "AnalyzeFaceForVerifyAsync failed while enriching Verify response");
+                // Bad base64 / unreadable image is the caller's input, not a system fault — no alert.
+                if (ex is not FormatException and not InvalidDataException)
+                {
+                    await SendExceptionEmailAsync("Face_Verify_SideDetect", ex).ConfigureAwait(true);
+                }
                 return null;
             }
         }
@@ -1167,6 +1198,7 @@ namespace MxfaceWebAPI.Controllers.V3
             catch (RpcException ex)
             {
                 _logger.LogError(ex, "gRPC BioAnalyze (Liveness) call failed");
+                await SendExceptionEmailAsync("Face_Liveness", ex).ConfigureAwait(true);
                 await LogFaceTransactionAsync(BiometricFeatureType.FaceLiveness, reqId, requestTimestamp, requestPayloadJson, "{}", ex.StatusCode.ToString(), "GRPC");
                 return StatusCode(500, MxfaceWebAPI.Models.Response.ApiErrorEnvelope.Create(500, "Face liveness service is unavailable."));
             }
