@@ -38,27 +38,40 @@ namespace MxfaceWebAPI.Services
                 var clientId = httpContext?.Items["ClientId"]?.ToString() ?? "N/A";
 
                 var fromAddress = _configuration["ExceptionFromEmail:SmtpUsername"];
-                var toAddress = _configuration["ExceptionFromEmail:ToAddress"];
-                //if (string.IsNullOrWhiteSpace(fromAddress) || string.IsNullOrWhiteSpace(toAddress))
-                //{
-                //    _logger.LogWarning("ExceptionMailSend skipped for {Operation} — ExceptionFromEmail config is incomplete", message);
-                //    return;
-                //}
+                // Same keys as the legacy webapi.face project: "ExceptionToEmail" (comma-separated
+                // list) + optional "ExceptionToCCMail". ExceptionFromEmail:ToAddress kept as a fallback.
+                var toAddress = _configuration["ExceptionToEmail"] is { Length: > 0 } legacyTo
+                    ? legacyTo
+                    : _configuration["ExceptionFromEmail:ToAddress"];
+                var ccAddress = _configuration["ExceptionToCCMail"];
+                if (string.IsNullOrWhiteSpace(fromAddress) || string.IsNullOrWhiteSpace(toAddress))
+                {
+                    _logger.LogWarning("Exception alert email skipped for {Operation} — ExceptionFromEmail:SmtpUsername or ExceptionToEmail is not configured", message);
+                    return;
+                }
 
                 mailMessage = new MailMessage
                 {
                     From = new MailAddress(fromAddress),
                     Subject = "MxFace Exception: " + _environment.EnvironmentName,
-                    Body = $"ClientId: {clientId}\n\nError: {message}\n\nMessage: {ex.Message}\n\nStackTrace:\n{ex.StackTrace}"
+                    Body = $"ClientId: {clientId}\nPath: {httpContext?.Request.Method} {httpContext?.Request.Path}\n\nError: {message}\n\nException: {ex.GetType().FullName}\nMessage: {ex.Message}\n\nStackTrace:\n{ex.StackTrace}"
                 };
+                // MailAddressCollection.Add accepts a comma-separated list.
                 mailMessage.To.Add(toAddress);
+                if (!string.IsNullOrWhiteSpace(ccAddress))
+                {
+                    mailMessage.CC.Add(ccAddress);
+                }
 
                 await SendExceptionAsync(mailMessage).ConfigureAwait(true);
+                _logger.LogInformation("Exception alert email sent for {Operation} to {To}", message, toAddress);
             }
-            catch (Exception)
+            catch (Exception mailEx)
             {
-                // Already logged inside SendExceptionAsync — swallow here so a failed alert can
-                // never turn into a different outcome for the real API caller.
+                // SMTP failures are already logged in SendExceptionAsync; this also catches bad
+                // config (e.g. a malformed address) that previously failed silently. Swallowed so a
+                // failed alert can never change the outcome for the real API caller.
+                _logger.LogError(mailEx, "Exception alert email could not be sent for {Operation}", message);
             }
             finally
             {
