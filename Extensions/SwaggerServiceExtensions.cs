@@ -23,6 +23,11 @@ namespace MxfaceWebAPI.Extensions
                     Title = "Biometric API V1",
                     Version = "v1"
                 });
+                options.SwaggerDoc("ObjectDetection", new OpenApiInfo
+                {
+                    Title = "MXFace - Object Detection",
+                    Version = "v1"
+                });
 
                 options.DocInclusionPredicate((docName, apiDesc) => apiDesc.GroupName == docName);
 
@@ -65,6 +70,7 @@ namespace MxfaceWebAPI.Extensions
                 options.SwaggerEndpoint("/swagger/Face API V3/swagger.json", "Face API V3");
                 options.SwaggerEndpoint("/swagger/Identity V3/swagger.json", "Identity V3 (1-to-n)");
                 options.SwaggerEndpoint("/swagger/BiometricAPI/swagger.json", "Biometric API");
+                options.SwaggerEndpoint("/swagger/ObjectDetection/swagger.json", "Object Detection");
 
                 // Public-facing docs: hide the standalone "Schemas" panel at the bottom of the
                 // page (internal model shapes). Each endpoint's own request/response body is

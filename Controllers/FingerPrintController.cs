@@ -37,9 +37,9 @@ namespace MxfaceWebAPI.Controllers
         private const int FingerPosition = 0;
         private static int MapBioFormatCode(string format) => format switch
         {
-            "BMP" => 0,
-            "JPEG" => 1,
-            "PNG" => 2,
+            "BMP" => 13,
+            "JPEG" => 14,
+            "PNG" => 15,
             _ => throw new InvalidDataException($"Unsupported image format for BioAnalyze: {format}")
         };
 

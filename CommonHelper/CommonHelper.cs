@@ -38,6 +38,34 @@ namespace MxfaceWebAPI.CommonHelper
         public static readonly string OCRFileSizeValidation = "Invalid file size, please pass valid files with file size less then 5 MB";
         public static readonly string ExternalIdNotValid = "ExternalId is not valid";
 
+        // Max decoded image size accepted per image. Checked before decoding so oversized
+        // payloads are rejected with a 400 instead of failing later at the gRPC message limit.
+        public const long MaxImageSizeBytes = 2 * 1024 * 1024; // 2 MB
+        public static readonly string ImageSizeExceeded = "Image size must not exceed 2 MB.";
+
+        // Computes the decoded byte size of a base64 string from its length alone (no decode /
+        // allocation). Tolerates a "data:image/...;base64," prefix if a client sends a data URL.
+        public static long GetBase64DecodedSize(string base64)
+        {
+            if (string.IsNullOrEmpty(base64))
+                return 0;
+
+            int start = 0;
+            if (base64.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+            {
+                int comma = base64.IndexOf(',');
+                if (comma >= 0)
+                    start = comma + 1;
+            }
+
+            long len = base64.Length - start;
+            int padding = base64.EndsWith("==") ? 2 : base64.EndsWith('=') ? 1 : 0;
+            return Math.Max(0, (len * 3 / 4) - padding);
+        }
+
+        public static bool IsImageSizeExceeded(string base64) =>
+            GetBase64DecodedSize(base64) > MaxImageSizeBytes;
+
         // Converts a target False Acceptance Rate (as a percentage, e.g. 0.01 for 0.01%) into the
         // normalized matching-threshold score an ABIS master confidence value must reach to be
         // considered a match, per the ABIS Client API doc's FAR -> Threshold formula/table

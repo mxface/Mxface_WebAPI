@@ -18,6 +18,13 @@ namespace MxfaceWebAPI.Extensions
             services.AddScoped<IGroupService, GroupService>();
             services.AddScoped<IFaceIdentityMapDataAccess, FaceIdentityMapDataAccess>();
 
+            // Vehicle / Number plate / OCR — external HTTP services (ObjectDetection:* in appsettings).
+            services.AddHttpClient(ObjectDetectionApiHelper.HttpClientName, client =>
+            {
+                client.Timeout = TimeSpan.FromSeconds(100);
+            });
+            services.AddScoped<IObjectDetectionApiHelper, ObjectDetectionApiHelper>();
+
             return services;
         }
 

@@ -36,8 +36,8 @@ namespace MxfaceWebAPI.Controllers.V3
         // corrected from real master feedback, same as this project's other flagged placeholders
         // (see CLAUDE.md "Known placeholder/unconfirmed values").
         private const int BioFormatBmp = 0;
-        private const int BioFormatJpeg = 1;
-        private const int BioFormatPng = 2;
+        private const int BioFormatJpeg = 0;
+        private const int BioFormatPng = 0;
         private const int FacePosition = 0;
 
         private const int VerifyMode = 0;
@@ -871,6 +871,16 @@ namespace MxfaceWebAPI.Controllers.V3
             {
                 response.ErrorCode = BiometricResponseCode.BadRequest;
                 response.ErrorMessage = global::MxfaceWebAPI.CommonHelper.CommonHelper.InValidRequest;
+                return await ReturnResponse(response);
+            }
+
+            // Reject images over 2 MB before decoding — two large base64 images in one Match
+            // request exceed the gRPC message limit and surface as a misleading 503 + alert email.
+            if (global::MxfaceWebAPI.CommonHelper.CommonHelper.IsImageSizeExceeded(model.encoded_image1) ||
+                global::MxfaceWebAPI.CommonHelper.CommonHelper.IsImageSizeExceeded(model.encoded_image2))
+            {
+                response.ErrorCode = BiometricResponseCode.BadRequest;
+                response.ErrorMessage = global::MxfaceWebAPI.CommonHelper.CommonHelper.ImageSizeExceeded;
                 return await ReturnResponse(response);
             }
 
